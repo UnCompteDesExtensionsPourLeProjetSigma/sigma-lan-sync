@@ -375,14 +375,16 @@ const assistantSessionIds = (source) => (source.chats || []).flatMap(c => (c.ass
 /**
  * Pull from a paired device directly into this library's SQLite database (`db`) and disk folders (`paths`).
  */
-export async function runPull({ db, paths, ctx, peer, store, options, aliases = {}, signal, progress = () => {} }) {
+export async function runPull({ db, paths, ctx, peer, store, options, aliases = {}, signal, progress = () => {},
+    // Named phases so the same note reads correctly on the downloader and on the uploader that follows this job.
+    sourceName = 'the other device', targetName = 'this library' }) {
     const datasets = datasetsOf(options);
     const includeSecrets = options.secrets === true;
     const note = (text, done = 0, total = 0) => progress({ done, total, note: text });
 
-    note('Scanning the other device');
+    note(`Scanning ${sourceName}`);
     const theirs = await peer.json('/peer/manifest', { method: 'POST', json: { datasets, includeSecrets }, signal, timeout: 0 });
-    note('Scanning this library');
+    note(`Scanning ${targetName}`);
     const target = buildManifestFromDb(db, paths, store, { datasets, includeSecrets });
 
     note('Comparing');
@@ -411,7 +413,7 @@ export async function runPull({ db, paths, ctx, peer, store, options, aliases = 
     // Nothing planned means nothing for the merge to copy: skip the snapshot request and the merge entirely.
     if (totalChanges > 0) {
         // Download the remote SQLite snapshot and merge all selected datasets inside one transaction
-        note('Preparing database snapshot on the other device');
+        note(`Preparing database snapshot on ${sourceName}`);
         // Written straight to disk: a first sync of a large library is still many gigabytes, and holding it in a
         // Buffer both doubles the memory and hits the buffer size limit. node:http also waits out a slow VACUUM,
         // where fetch would give up on the headers after five minutes.
@@ -429,8 +431,8 @@ export async function runPull({ db, paths, ctx, peer, store, options, aliases = 
             if (pct < 0 && now - lastSnapAt < 400) return;
             lastSnapPct = pct;
             lastSnapAt = now;
-            if (total > 0) note(`Downloading database snapshot — ${fmtBytes(done)} of ${fmtBytes(total)}`, done, total);
-            else note(`Downloading database snapshot — ${fmtBytes(p.written || p.received || 0)}`);
+            if (total > 0) note(`Downloading database snapshot from ${sourceName} — ${fmtBytes(done)} of ${fmtBytes(total)}`, done, total);
+            else note(`Downloading database snapshot from ${sourceName} — ${fmtBytes(p.written || p.received || 0)}`);
         };
         try {
             await peer.download('/peer/db-snapshot', {

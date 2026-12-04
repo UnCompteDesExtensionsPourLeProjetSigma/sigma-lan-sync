@@ -224,6 +224,8 @@ test('the phone pairs with the desktop through its link and the code both screen
 test('an unpaired caller and a wrong code are refused', async () => {
     const unsigned = await desk.ext('/peer/manifest', 'POST', { datasets: ['characters'] });
     assert.equal(unsigned.status, 401);
+    const unsignedJob = await desk.ext('/peer/pull-job/1', 'GET');
+    assert.equal(unsignedJob.status, 401);
     const forged = await fetch(`${desk.base}/api/ext/lan-sync/peer/manifest`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-lan-sync-device': phoneId, 'x-lan-sync-time': String(Date.now()), 'x-lan-sync-sig': 'AAAA' },
@@ -324,8 +326,18 @@ test('a chat continued on the phone is pushed back to the desktop', async () => 
     const pushed = await phone.ext(`/peers/${deskId}/push`, 'POST', {});
     assert.equal(pushed.status, 200, JSON.stringify(pushed.body));
     assert.equal(pushed.body.accepted, true);
+    assert.equal(pushed.body.jobProgress, true, 'the puller advertises that its job can be followed');
+    assert.ok(Number.isInteger(pushed.body.monitorJobId), 'the uploader starts a job to follow it');
     const job = await jobDone(desk, pushed.body.jobId);
     assert.equal(job.status, 'done', job.error);
+
+    // the uploader follows the desk's pull job and ends with the same result on its own card
+    const monitor = await jobDone(phone, pushed.body.monitorJobId);
+    assert.equal(monitor.status, 'done', monitor.error);
+    const phonePeer = (await phone.ext('/status')).body.peers.find(p => p.id === deskId);
+    const deskPeer = (await desk.ext('/status')).body.peers.find(p => p.id === phoneId);
+    assert.equal(phonePeer.lastSync.direction, 'push');
+    assert.deepEqual(phonePeer.lastSync.counts, deskPeer.lastSync.counts);
 
     const deskChat = (await desk.api(`/chats/${ids.deskChat}?msgTail=1`)).body;
     assert.equal(deskChat.messages.at(-1).content, 'Written on the bus.');
@@ -939,8 +951,12 @@ test('a "Send to It" sync with no browser open on the receiver leaves x_evolutia
     const pushed = await phone.ext(`/peers/${deskId}/push`, 'POST', {});
     assert.equal(pushed.status, 200, JSON.stringify(pushed.body));
     assert.equal(pushed.body.accepted, true);
+    assert.equal(pushed.body.jobProgress, true);
+    assert.ok(Number.isInteger(pushed.body.monitorJobId));
     const job = await jobDone(desk, pushed.body.jobId);
     assert.equal(job.status, 'done', job.error);
+    const monitor = await jobDone(phone, pushed.body.monitorJobId);
+    assert.equal(monitor.status, 'done', monitor.error);
 
     // 3. Verify on desktop that x_evolutia_cards has PushHero enabled AND Demetri's description is {{evolutia_persona}}
     const deskChars = (await desk.api('/characters?q=PushHero')).body.items;

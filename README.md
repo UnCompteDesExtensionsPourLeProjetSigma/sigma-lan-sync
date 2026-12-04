@@ -30,7 +30,7 @@ Both screens then show the same six digits. If they match, press **Allow** on th
 Each paired device has three buttons:
 
 - **Download** copies the other device's library into this one.
-- **Upload** asks the other device to download from this one.
+- **Upload** asks the other device to download from this one. Its card then follows that download, so you see the same phases and counts here.
 - **Check** shows what a download would change, without changing anything.
 
 Under **Sync Preferences & Auto Sync** you choose what goes across:
@@ -76,7 +76,7 @@ Turning it off stops discovery and syncing. It does not undo syncs that already 
 - **Pairing:** the QR code (or the nearby message) carries the device's addresses and its X25519 public key. The two devices work out a shared secret from each other's keys, so the secret itself never crosses the network. The six digits come from both keys: a device sitting in between would show different digits.
 - **Every request after that is signed** with the secret (HMAC-SHA256 over method, path, time and body). A paired device can only read. "Upload" asks the other side to download.
 - **Copying:** the sending device takes a snapshot of its database, leaving out device-only state (the change log, LAN Sync's own data, and connections or secrets unless you ticked them). When a selection names the rows, it builds a filtered snapshot in one pass (schema only + selected rows + rebuilt trigger FTS; **no full `VACUUM INTO` + re-`VACUUM`**; falls back to atomic `VACUUM INTO` + `VACUUM` for older schemas/in-memory sources), streams it (optionally gzip-compressed; straight to disk, not held in memory, no ~2 GB limit), and the receiving device merges the ticked tables in one SQLite transaction, then fetches any new or changed pictures and attachments by streaming them to disk atomically. If nothing changed, no snapshot is sent or merged.
-- **Progress:** the peer card names the current phase. Scanning and comparing show an indeterminate bar (there is no cheap row/byte total), the snapshot shows real bytes (gzip uses the sender's plain size), media counts each file after it finishes, and a no-op says "Nothing changed" instead of sitting at 0%. Applying the database is one transaction, so it completes in one step rather than ticking.
+- **Progress:** the peer card names the current phase. Scanning and comparing show an indeterminate bar (there is no cheap row/byte total), the snapshot shows real bytes (gzip uses the sender's plain size), media counts each file after it finishes, and a no-op says "Nothing changed" instead of sitting at 0%. Applying the database is one transaction, so it completes in one step rather than ticking. The **Upload** button is the other device doing a pull, so your device follows its job and shows the same phases prefixed **Other device:**, including the real byte and file counts. A device running an older version still syncs, but cannot be followed that way, and the card simply shows no upload progress.
 - **Reachable:** a paired device is marked **Reachable** when it has been seen by LAN discovery or it answers a signed `hello` at its last known address. It no longer needs the LAN Sync window to be open on both devices.
 
 ## Limits

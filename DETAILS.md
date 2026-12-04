@@ -45,12 +45,12 @@ This file records what `sigma-lan-sync` does, what changed in the current implem
 For a pull from **source** into **target** (`runPull`):
 
 1. datasets selected; `includeSecrets`; `dryRun`.
-2. `note('Scanning the other device')`; **POST `/peer/manifest`** source → returns source `buildManifestFromDb`. Indeterminate: a full scan has no row/byte total. 
-3. `note('Scanning this library')`; build **target** manifest locally (`buildManifestFromDb`). Indeterminate. 
+2. `note('Scanning <source name>')`; **POST `/peer/manifest`** source → returns source `buildManifestFromDb`. Indeterminate: a full scan has no row/byte total. 
+3. `note('Scanning <target name>')`; build **target** manifest locally (`buildManifestFromDb`). Indeterminate. 
 4. `note('Comparing')`; `alignSource(theirs, target, aliases)`; `makePlan(...)`; `planCounts`; `planSize`. Indeterminate. 
 5. `dryRun` → `note('Check complete')`; return `{counts, errors, aliases, missingExtensions}`. 
 6. If `planSize === 0`, **no snapshot + no merge**; `note('Nothing changed — skipping the database copy')`. 
-7. If `planSize > 0`: `note('Preparing database snapshot on the other device')` (the source builds it before the first byte, so this is the only honest state); `planSelection(plan, aligned.source)`; **`peer.download('/peer/db-snapshot')`** `POST`, signed; `compress:true`; `datasets`, `includeConnections`, `includeSecrets`, `selection`; **`onProgress`** switches to `Downloading database snapshot — x of y` (`X-Snapshot-Length` = plain size, `written` = inflated bytes; gzip has no `Content-Length`; older peer → indeterminate). `note('Applying database changes')`; `mergeSnapshotIntoDb(...)`; `remoteStudioIds`/`remoteAsstIds`; `tmpSnap` cleanup; `note('Database changes applied')`. The merge is **one synchronous transaction**, so it cannot emit live progress without losing atomicity; the bar jumps from applying to complete. 
+7. If `planSize > 0`: `note('Preparing database snapshot on <source name>')` (the source builds it before the first byte, so this is the only honest state); `planSelection(plan, aligned.source)`; **`peer.download('/peer/db-snapshot')`** `POST`, signed; `compress:true`; `datasets`, `includeConnections`, `includeSecrets`, `selection`; **`onProgress`** switches to `Downloading database snapshot from <source name> — x of y` (`X-Snapshot-Length` = plain size, `written` = inflated bytes; gzip has no `Content-Length`; older peer → indeterminate). `note('Applying database changes')`; `mergeSnapshotIntoDb(...)`; `remoteStudioIds`/`remoteAsstIds`; `tmpSnap` cleanup; `note('Database changes applied')`. The merge is **one synchronous transaction**, so it cannot emit live progress without losing atomicity; the bar jumps from applying to complete. 
 8. `note('Checking media files')`; **POST `/peer/files-manifest`**; `buildFileManifest`; remap ids; `need`; if nothing to fetch `note('Media files are up to date')`; **`eachLimited(4)`**; `peer.download('/peer/file/...', {method:'GET', dst, timeout:120_000})`; `mkdir`, atomic rename; clear avatar thumbs; `filesToRename`; `filesToDelete`. Each file is counted **after it settles** (`Downloaded k of n`), not when it starts. 
 9. `setImmediate`; `note('Sync complete')` (or `Finished with k error(s)`); return `{counts, errors, aliases, missingExtensions}`. 
 
@@ -68,6 +68,8 @@ For a pull from **source** into **target** (`runPull`):
 - **finish:** `Sync complete`, or `Finished with k error(s)`. 
 
 The **source** still cannot report snapshot-preparation progress: `/peer/db-snapshot` builds the snapshot before the first response byte, so the puller only sees “downloading” once bytes start. `VACUUM` has no progress callback. 
+
+**Manual Upload progress** shows the *receiver's* progress, because an Upload is only a request: `POST /peers/:id/push` asks the other device to pull. (Auto-sync still sends the request without following it.) The receiver's `/peer/pull-request` answers with `{jobId, jobProgress:true}`; the uploader then starts a local `push-<peer>` job (`startPushMonitor`) that polls signed **`GET /peer/pull-job/:id`** about once a second. It forwards the same real `{done,total,note}` prefixed **`Other device:`** (so scan/snapshot/applying/media read correctly from this side), and copies the receiver's fresh `lastSync` onto the uploader's peer record with `direction:'push'`. `total=0` stays indeterminate. The poll has **no per-request deadline** (a long snapshot `VACUUM` must not look like a dead device); three consecutive connection errors, a 404 (restarted/dismissed job) or a remote failure ends it with a clear error. An older receiver omits `jobProgress`, so no monitor starts and behaviour is exactly as before. The monitor is a host job, so it occupies LAN Sync's job lane while it runs: a Download started meanwhile waits until the upload finishes. Cancelling it stops the watching, not the receiver's pull (there is no remote cancel route). 
 
 ---
 
@@ -94,7 +96,7 @@ The **source** still cannot report snapshot-preparation progress: `/peer/db-snap
 
 ### `server/sync.js`
 - **`datasetsOf`**, **`resolveMediaFile`**. 
-- **`runPull`**: §3. `note(text, done, total)`; phases `scanning` → `comparing` → `downloading-snapshot` (bytes) → `applying` (one transaction, no live ticks) → `checking-media`/`downloading-media` (files) → `done`; `errors`, `eachLimited`, `setImmediate`. `total=0` means indeterminate, not 0%. 
+- **`runPull`**: §3. `note(text, done, total)`; `sourceName`/`targetName` make the scan/snapshot notes read correctly on both the downloader and the uploader following the job; phases `scanning` → `comparing` → `downloading-snapshot` (bytes) → `applying` (one transaction, no live ticks) → `checking-media`/`downloading-media` (files) → `done`; `errors`, `eachLimited`, `setImmediate`. `total=0` means indeterminate, not 0%. 
 - **`createDbSnapshot(db, {includeConnections, includeSecrets, selection})`**: with `selection`, **`createFilteredDbSnapshot`** (schema-only + selected `INSERT SELECT` + scrub + `BEGIN` read tx + `foreign_keys=OFF` + rebuild trigger FTS + `secure_delete`, no `VACUUM`); `createLegacyDbSnapshot` fallback `VACUUM INTO` + `ATTACH` + scrub + `pruneSnapshot` + `VACUUM`. `createLegacyDbSnapshot` for no `selection`. **`pruneSnapshot`** still used by legacy. 
 - **`pruneSnapshot`**: `cell` selection; `notIn` preserves NULL; ordered; FK off. **Only listed tables pruned.** 
 - **`mergeSnapshotIntoDb`**: `ATTACH remote`; `foreign_keys=OFF`; `writableCols`, `upsertSql`; `adoptId`; `tablesWithColumn`; `adoptSetting`; `ensureWorldPlaceholder`; `nextLocalSnapId`; `heldKeysFor`; `pkKey`; `rowTimestamp`; `moveBlocker`; `remapAssistantIds`; `msgIdMap`; `attIdMap`; `seen*`; `plannedSettings`; `missingExtensions`; `ctx.report`. 
@@ -110,7 +112,7 @@ The **source** still cannot report snapshot-preparation progress: `/peer/db-snap
 - `pipeline` uses `node:stream/promises`. `node:zlib`. 
 
 ### `server/index.js`
-- `signed`. **`GET /status`**: paired `reachable` (`discovered || probePeer`, cached ~10–15s; signed `POST /peer/hello`, 2.5s timeout); **`/peer/manifest`**; **`/peer/db-snapshot`** (`selection`, scrub opts; `Vary`; optional gzip; `Content-Length` raw; **`X-Snapshot-Length` plain size**; stream; cleanup); **`/peer/files-manifest`**; **`/peer/file/:kind`** (`resolveMediaFile`, `fs`, `Readable`); pairing; pull/upload; status. `client/index.js init` fires one `/status` to start discovery + auto-sync without the panel. 
+- `signed`. **`GET /status`**: paired `reachable` (`discovered || probePeer`, cached ~10–15s; signed `POST /peer/hello`, 2.5s timeout); **`/peer/manifest`**; **`/peer/db-snapshot`** (`selection`, scrub opts; `Vary`; optional gzip; `Content-Length` raw; **`X-Snapshot-Length` plain size**; stream; cleanup); **`/peer/files-manifest`**; **`/peer/file/:kind`** (`resolveMediaFile`, `fs`, `Readable`); pairing; pull/upload; status. **`startPushMonitor`**: after `POST /peers/:id/push` is accepted with `jobProgress`, a local `push-<peer>` job polls **`GET /peer/pull-job/:id`** (~1 s, no deadline) and forwards the other device's `{done,total,note}` prefixed `Other device:`, then copies its fresh `lastSync`. **`POST /peer/pull-request`** answers `{accepted,jobId,jobProgress:true}`; **`GET /peer/pull-job/:id`** returns that caller's own job only (`key === pull-<caller>`), with `lastSync` only when newer than `startedAt`. `client/index.js init` fires one `/status` to start discovery + auto-sync without the panel. 
 
 ### `server/crypto.js`
 - `canon`, `sha256`, `hmac`, `safeEqual`, `signHeaders`, X25519 `keyPair`/`deriveSecret`, `shortCode`. 
@@ -184,13 +186,15 @@ All under `/api/ext/lan-sync`. **Nothing internet.**
 
 **Pull request:** `POST /peer/manifest` (`datasets`,`includeSecrets`). 
 
+**Upload follow-up:** `POST /peer/pull-request` answers `{accepted,jobId,jobProgress:true}`; the uploader then polls signed `GET /peer/pull-job/:id` for `{status,progress,error,startedAt,endedAt,lastSync}`. Only the caller's own `pull-<caller>` job is visible; the receiver's finished jobs are kept in memory (last 20). 
+
 **Manifest response:** compact listing; **source→target only**. Target not sent. **No raw payloads.** 
 
 **Snapshot:** `POST /peer/db-snapshot` request (`datasets`,`includeConnections`,`includeSecrets`,`selection`). Response `application/x-sqlite3`, **scrubbed; `selection` → filtered `createFilteredDbSnapshot`; no `VACUUM INTO`+`VACUUM`; fallback `VACUUM INTO` + `pruneSnapshot` + `VACUUM`**. **Optional `Content-Encoding: gzip`**. `Content-Length` only raw. **Streamed; not in memory; no ~2GB.** `planSize===0` none. Older peer no `selection` whole scrubbed. 
 
 **Media list:** `POST /peer/files-manifest`. `GET /peer/file/<kind>?path=`. Only `need`. `kind==='avatars'` + `kind==='personas'` `need=true`. `st.size !== rf.size`. **Streamed; not in memory; atomic.** No media compression. 
 
-**No target→source content.** Upload asks source to pull. 
+**No target→source content.** Upload asks source to pull, then follows that job for progress. 
 
 **Network ≠ processing.** A sync can read/write ~2×N locally + ~N temp while sending ~small. 
 
@@ -306,7 +310,7 @@ Assume no cache, no app writes, no evolutia extras, no `x_*`, raw `Content-Lengt
 
 ## 12. Implementation status & tests
 
-**Current:** #7a + #5 + shared cleanup + **#2 filtered snapshot + legacy fallback** + **honest progress** done. No #1/#3/#4/#6. `node --check`. **55/55** on Node **v22.23.5**, `SIGMA_DIR=...\ProjectSigma`, `evolutia` sibling. 
+**Current:** #7a + #5 + shared cleanup + **#2 filtered snapshot + legacy fallback** + **honest progress** + **uploader follows the receiver's pull job** done. No #1/#3/#4/#6. `node --check`. **55/55** on Node **v22.23.5**, `SIGMA_DIR=...\ProjectSigma`, `evolutia` sibling. 
 
 ```bash
 node --check server/*.js

@@ -180,8 +180,9 @@ export function createPanel(ctx) {
     // ── devices (nearby unpaired + paired targets, TauriTavern style) ──
 
     function jobFor(peerId) {
-        const mine = (status?.jobs || []).filter(j => j.key === `pull-${peerId}`);
-        return mine.find(j => j.status === 'running' || j.status === 'queued') || mine.at(-1) || null;
+        // a Download is a local pull job; an Upload follows the pull job it asked the other device to run
+        const mine = (status?.jobs || []).filter(j => j.key === `pull-${peerId}` || j.key === `push-${peerId}`);
+        return mine.find(j => j.status === 'running' || j.status === 'queued') || mine[0] || null;
     }
 
     function paintPeers() {
@@ -260,7 +261,7 @@ export function createPanel(ctx) {
                     ${state}
                     <div class="ls-verbs">
                         <button type="button" class="cl-btn cl-btn-sm cl-btn-primary" data-ls-act="pull" data-id="${esc(p.id)}"${busy ? ' disabled' : ''}><i class="fa-solid fa-download" aria-hidden="true"></i> Download</button>
-                        <button type="button" class="cl-btn cl-btn-sm cl-btn-secondary" data-ls-act="push" data-id="${esc(p.id)}"><i class="fa-solid fa-upload" aria-hidden="true"></i> Upload</button>
+                        <button type="button" class="cl-btn cl-btn-sm cl-btn-secondary" data-ls-act="push" data-id="${esc(p.id)}"${busy ? ' disabled' : ''}><i class="fa-solid fa-upload" aria-hidden="true"></i> Upload</button>
                         <button type="button" class="cl-btn cl-btn-sm cl-btn-secondary" data-ls-act="check" data-id="${esc(p.id)}"${busy ? ' disabled' : ''}><i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i> Check</button>
                     </div>
                 </div>`;
@@ -568,8 +569,8 @@ export function createPanel(ctx) {
             const nowRunning = (nextStatus.jobs || []).some(j => j.status === 'running' || j.status === 'queued');
             const busy = hadRunningJob || nowRunning;
             const nextDoneEnd = maxDoneJobEnd(nextStatus.jobs);
-            const justFinished = (hadRunningJob && !nowRunning && (nextStatus.jobs || []).some(j => j.status === 'done'))
-                || (nextDoneEnd > lastDoneJobEnd && !nowRunning);
+            // only a job that actually finished "done" is a completed sync; a failed one must not run afterSync
+            const justFinished = nextDoneEnd > lastDoneJobEnd && !nowRunning;
             hadRunningJob = nowRunning;
             if (nextDoneEnd > lastDoneJobEnd) lastDoneJobEnd = nextDoneEnd;
             status = nextStatus;

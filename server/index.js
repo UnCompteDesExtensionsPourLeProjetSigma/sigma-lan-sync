@@ -17,6 +17,8 @@ import { runPull, createDbSnapshot, resolveMediaFile, mergeDuplicateCharacter } 
 const PAIRING_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING = 5;
 const enc = encodeURIComponent;
+// how often an uploader follows the pull job it asked the other device to run
+const PUSH_POLL_MS = 1000;
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -40,6 +42,8 @@ export function register(router, ctx) {
     const discovery = createLanDiscovery();
     // background auto-sync state per account
     const autoStates = new Map();
+    // pushes waiting for the other device's answer, so a double click cannot ask it twice
+    const pushPending = new Set();
 
     // paired-device reachability, cached; "reachable" = answered a signed hello at its last known address.
     // Independent of UDP discovery, which may be blocked or may not have run on the other side yet.
@@ -693,7 +697,7 @@ export function register(router, ctx) {
     });
 
     const startPull = (req, peerRecord, options, label) => {
-        const { store, me } = parts(req);
+        const { store, me, name } = parts(req);
         const db = req.db;
         const paths = req.paths;
         const peer = peerClient({ address: peerRecord.address, deviceId: me.deviceId, secret: peerRecord.secret });
@@ -702,7 +706,11 @@ export function register(router, ctx) {
             label,
             run: async ({ signal, progress }) => {
                 const aliases = store.peer(peerRecord.id)?.aliases || {};
-                const result = await runPull({ db, paths, ctx, peer, store, options, aliases, signal, progress });
+                const result = await runPull({
+                    db, paths, ctx, peer, store, options, aliases, signal, progress,
+                    sourceName: peerRecord.customName || peerRecord.name,
+                    targetName: name,
+                });
                 store.updatePeer(peerRecord.id, {
                     aliases: result.aliases,
                     lastSync: {
@@ -717,6 +725,65 @@ export function register(router, ctx) {
                     throw new Error(`${result.errors.length} item${result.errors.length === 1 ? '' : 's'} could not be synced: ${result.errors.slice(0, 3).map(e => `${e.what} (${e.error})`).join('; ')}`);
                 }
                 return { counts: result.counts, missingExtensions: result.missingExtensions || [] };
+            },
+        });
+    };
+
+    // "Upload" leaves the real pull running on the other device. This local job follows that job over a signed
+    // request, so the uploader's card shows the same honest phases instead of a blank screen.
+    const startPushMonitor = (req, record, remoteJobId) => {
+        const { store, me } = parts(req);
+        const db = req.db;
+        const displayName = record.customName || record.name;
+        const peer = peerClient({ address: record.address, deviceId: me.deviceId, secret: record.secret });
+        return ctx.jobs.run(db, {
+            key: `push-${record.id}`,
+            label: `Uploading to ${displayName}`,
+            run: async ({ signal, progress }) => {
+                let lost = 0;
+                for (;;) {
+                    await sleep(PUSH_POLL_MS);
+                    if (signal?.aborted) return { counts: {} };
+                    let job;
+                    try {
+                        // no deadline: the other device can be busy in a long snapshot VACUUM, which is not a hang
+                        job = await peer.json(`/peer/pull-job/${enc(remoteJobId)}`, { signal, timeout: 0 });
+                        lost = 0;
+                    } catch (e) {
+                        if (signal?.aborted) throw e;
+                        if (e?.status === 404) {
+                            throw new Error(`${displayName} is no longer reporting this sync — it may have been restarted`);
+                        }
+                        if (++lost >= 3) throw new Error(`Lost contact with ${displayName} while it was syncing`);
+                        continue;
+                    }
+
+                    // The other device writes lastSync just before its job ends; a fresh one describes this sync.
+                    if (job.startedAt && job.lastSync && Number(job.lastSync.at) >= Number(job.startedAt)) {
+                        store.updatePeer(record.id, {
+                            lastSync: {
+                                at: Number(job.lastSync.at) || Date.now(),
+                                direction: 'push',
+                                counts: job.lastSync.counts || {},
+                                errors: Array.isArray(job.lastSync.errors) ? job.lastSync.errors.slice(0, 20) : [],
+                                missingExtensions: Array.isArray(job.lastSync.missingExtensions) ? job.lastSync.missingExtensions : [],
+                            },
+                        });
+                    }
+
+                    if (job.status === 'done') {
+                        progress({ done: 1, total: 1, note: `Other device: ${job.progress?.note || 'Sync complete'}` });
+                        return { counts: job.lastSync?.counts || {} };
+                    }
+                    if (job.status === 'failed') throw new Error(job.error || `${displayName} could not finish the sync`);
+                    if (job.status === 'cancelled') throw new Error(`The sync was stopped on ${displayName}`);
+
+                    const pr = job.progress || {};
+                    const note = job.status === 'queued'
+                        ? `Waiting for ${displayName} to start`
+                        : (pr.note ? `Other device: ${pr.note}` : 'Other device is syncing');
+                    progress({ done: Number(pr.done) || 0, total: Number(pr.total) || 0, note });
+                }
             },
         });
     };
@@ -743,14 +810,27 @@ export function register(router, ctx) {
         const { store, me, port } = parts(req);
         const record = store.peer(req.params.id);
         if (!record) return res.status(404).json({ error: 'No such paired device' });
-        const { mode, ...options } = syncOptions(req.db);
-        const peer = peerClient({ address: record.address, deviceId: me.deviceId, secret: record.secret });
+        const displayName = record.customName || record.name;
+        const busy = pushPending.has(`${req.userHandle || 'default'}:${record.id}`)
+            || ctx.jobs.list(req.db).some(j => j.key === `push-${record.id}` && (j.status === 'running' || j.status === 'queued'));
+        if (busy) return res.status(409).json({ error: `Already uploading to ${displayName}` });
+        const lock = `${req.userHandle || 'default'}:${record.id}`;
+        pushPending.add(lock);
         try {
+            const { mode, ...options } = syncOptions(req.db);
+            const peer = peerClient({ address: record.address, deviceId: me.deviceId, secret: record.secret });
             const answer = await peer.json('/peer/pull-request', { method: 'POST', json: { port, options }, timeout: 10_000 });
             store.updatePeer(record.id, { lastPushRequestAt: Date.now() });
-            res.json(answer);
+            // an older peer does not advertise jobProgress: the sync still runs, it just cannot be followed
+            const remoteJobId = Number(answer?.jobId);
+            const monitor = answer?.jobProgress === true && Number.isFinite(remoteJobId)
+                ? startPushMonitor(req, record, remoteJobId)
+                : null;
+            res.json({ ...answer, ...(monitor ? { monitorJobId: monitor.id } : {}) });
         } catch (e) {
             res.status(502).json({ error: e.message });
+        } finally {
+            pushPending.delete(lock);
         }
     });
 
@@ -976,6 +1056,28 @@ export function register(router, ctx) {
         };
         const displayName = record.customName || record.name;
         const job = startPull(req, record, options, `Syncing from ${displayName} (sent from it)`);
-        res.json({ accepted: true, jobId: job.id });
+        // jobProgress tells the asker it may follow this job; without it, an older asker simply gets the jobId
+        res.json({ accepted: true, jobId: job.id, jobProgress: true });
+    });
+
+    // The device that asked for a pull follows our job by id, so its own "Upload" shows real phases.
+    // Only the caller's own pull job is visible, never another paired device's.
+    router.get('/peer/pull-job/:id', signed, (req, res) => {
+        const { store } = parts(req);
+        const id = Number(req.params.id);
+        const job = Number.isInteger(id)
+            ? ctx.jobs.list(req.db).find(j => j.id === id && j.key === `pull-${req.peer.id}`)
+            : null;
+        if (!job) return res.status(404).json({ error: 'No such sync job' });
+        const lastSync = store.peer(req.peer.id)?.lastSync;
+        const fresh = job.startedAt && lastSync && Number(lastSync.at) >= Number(job.startedAt) ? lastSync : null;
+        res.json({
+            status: job.status,
+            progress: job.progress,
+            error: job.error,
+            startedAt: job.startedAt,
+            endedAt: job.endedAt,
+            lastSync: fresh,
+        });
     });
 }
