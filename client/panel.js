@@ -249,7 +249,7 @@ export function createPanel(ctx) {
                                     <strong>${esc(displayName)}</strong>
                                     <i class="fa-solid fa-pen-to-square" aria-hidden="true"></i>
                                 </button>
-                                ${p.online ? '<span class="ls-pill is-online">Online</span>' : ''}
+                                ${p.reachable ? '<span class="ls-pill is-online">Reachable</span>' : ''}
                             </div>
                             <button type="button" class="ls-link" data-ls-act="edit-address" data-id="${esc(p.id)}" title="Change its address">${esc(p.address)}</button>
                         </div>

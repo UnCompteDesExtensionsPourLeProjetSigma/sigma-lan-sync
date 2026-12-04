@@ -57,7 +57,7 @@ If a sync leaves you with the same character twice, open that character's menu a
 **It has a server half** (code that runs on the computer hosting Σ). That half finds other devices, does the pairing, and copies the data.
 
 **Sends, and where:** everything stays on your own network.
-- **A "here I am" message** every 10 seconds on your local network (UDP port 47788, to `239.255.77.88` and your network's broadcast address) so other installs can find this one. It holds the device's name, platform, Σ port, addresses and public key, and nothing from your library.
+- **A "here I am" message** every 10 seconds on your local network (UDP port 47788, to `239.255.77.88` and your network's broadcast address) so other installs can find this one. It starts when the app loads, not when the LAN Sync window is opened. It holds the device's name, platform, Σ port, addresses and public key, and nothing from your library.
 - **Your library, to a paired device that asks for it.** Only paired devices get an answer, and only for the kinds of data you ticked.
 - **Pairing requests,** to a device you chose to pair with.
 - Nothing goes to the internet, and nothing is sent to the extension's author.
@@ -77,6 +77,7 @@ Turning it off stops discovery and syncing. It does not undo syncs that already 
 - **Every request after that is signed** with the secret (HMAC-SHA256 over method, path, time and body). A paired device can only read. "Upload" asks the other side to download.
 - **Copying:** the sending device takes a snapshot of its database, leaving out device-only state (the change log, LAN Sync's own data, and connections or secrets unless you ticked them). When a selection names the rows, it builds a filtered snapshot in one pass (schema only + selected rows + rebuilt trigger FTS; **no full `VACUUM INTO` + re-`VACUUM`**; falls back to atomic `VACUUM INTO` + `VACUUM` for older schemas/in-memory sources), streams it (optionally gzip-compressed; straight to disk, not held in memory, no ~2 GB limit), and the receiving device merges the ticked tables in one SQLite transaction, then fetches any new or changed pictures and attachments by streaming them to disk atomically. If nothing changed, no snapshot is sent or merged.
 - **Progress:** the peer card names the current phase. Scanning and comparing show an indeterminate bar (there is no cheap row/byte total), the snapshot shows real bytes (gzip uses the sender's plain size), media counts each file after it finishes, and a no-op says "Nothing changed" instead of sitting at 0%. Applying the database is one transaction, so it completes in one step rather than ticking.
+- **Reachable:** a paired device is marked **Reachable** when it has been seen by LAN discovery or it answers a signed `hello` at its last known address. It no longer needs the LAN Sync window to be open on both devices.
 
 ## Limits
 

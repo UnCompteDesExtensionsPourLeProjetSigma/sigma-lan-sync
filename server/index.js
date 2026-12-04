@@ -18,6 +18,8 @@ const PAIRING_TTL_MS = 10 * 60 * 1000;
 const MAX_PENDING = 5;
 const enc = encodeURIComponent;
 
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
 function normalizeManualAddress(raw) {
     let s = String(raw || '').trim().replace(/\/+$/, '');
     s = s.replace(/^https?:\/\//i, '');
@@ -38,6 +40,42 @@ export function register(router, ctx) {
     const discovery = createLanDiscovery();
     // background auto-sync state per account
     const autoStates = new Map();
+
+    // paired-device reachability, cached; "reachable" = answered a signed hello at its last known address.
+    // Independent of UDP discovery, which may be blocked or may not have run on the other side yet.
+    const peerLiveness = new Map(); // id -> { at, reachable, checking }
+    const PROBE_TTL_ONLINE = 15_000;
+    const PROBE_TTL_OFFLINE = 10_000;
+    const PROBE_TIMEOUT = 2_500;
+    const PROBE_WAIT = 700;
+    const probePeer = (record, me, store) => {
+        const id = record.id;
+        let state = peerLiveness.get(id);
+        if (!state) { state = { at: 0, reachable: false, checking: null }; peerLiveness.set(id, state); }
+        const now = Date.now();
+        const ttl = state.reachable ? PROBE_TTL_ONLINE : PROBE_TTL_OFFLINE;
+        if (state.at && now - state.at < ttl) return state;
+        if (state.checking) return state;
+        state.checking = (async () => {
+            try {
+                const peer = peerClient({ address: record.address, deviceId: me.deviceId, secret: record.secret });
+                const body = await peer.json('/peer/hello', { method: 'POST', json: {}, timeout: PROBE_TIMEOUT });
+                state.reachable = true;
+                const d = body?.device;
+                if (d && typeof d === 'object') {
+                    const fields = {};
+                    if (typeof d.name === 'string' && d.name) fields.name = d.name.slice(0, 60);
+                    if (typeof d.platform === 'string' && d.platform) fields.platform = d.platform.slice(0, 20);
+                    if (Object.keys(fields).length) { try { store.updatePeer(id, fields); } catch { /* ignore */ } }
+                }
+            } catch {
+                state.reachable = false;
+            }
+            state.at = Date.now();
+            state.checking = null;
+        })();
+        return state;
+    };
 
     const getDirectKeys = (handle) => {
         let keys = directKeysByHandle.get(handle);
@@ -199,7 +237,8 @@ export function register(router, ctx) {
 
     // ── this device & discovery ─────────────────────────────
 
-    router.get('/status', (req, res) => {
+    router.get('/status', async (req, res, next) => {
+        try {
         const { store, me, name, platform, port, handle } = parts(req);
         const offer = liveOffer(handle);
         const listen = listenInfo(req);
@@ -207,7 +246,7 @@ export function register(router, ctx) {
         const discovered = discovery.snapshot().filter(d => d.id !== me.deviceId);
         const discoveredById = new Map(discovered.map(d => [d.id, d]));
 
-        const peers = store.peers().map((p) => {
+        const peers = await Promise.all(store.peers().map(async (p) => {
             const live = discoveredById.get(p.id);
             let address = p.address;
             let peerPlatform = p.platform || 'device';
@@ -220,14 +259,23 @@ export function register(router, ctx) {
                     store.updatePeer(p.id, { platform: peerPlatform });
                 }
             }
+            // "reachable" = seen by LAN discovery OR answered a signed hello at its last known address;
+            // no need for the other device's panel to be open, or for UDP to reach it.
+            let reachable = Boolean(live);
+            if (!live && p.address && p.secret && p.id) {
+                const state = probePeer(p, me, store);
+                if (state.checking) await Promise.race([state.checking, sleep(PROBE_WAIT)]);
+                reachable = Boolean(state.reachable);
+            }
             const { secret, aliases, ...rest } = p;
             return {
                 ...rest,
                 address,
                 platform: peerPlatform,
-                online: Boolean(live),
+                reachable,
+                online: reachable, // backwards-compatible alias; the pill says "Reachable"
             };
-        });
+        }));
 
         const pairedIds = new Set(peers.map(p => p.id));
         const nearby = discovered
@@ -264,6 +312,7 @@ export function register(router, ctx) {
             },
             jobs: ctx.jobs.list(req.db),
         });
+        } catch (e) { next(e); }
     });
 
     router.post('/discovery/refresh', (req, res) => {

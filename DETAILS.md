@@ -110,7 +110,7 @@ The **source** still cannot report snapshot-preparation progress: `/peer/db-snap
 - `pipeline` uses `node:stream/promises`. `node:zlib`. 
 
 ### `server/index.js`
-- `signed`. **`/peer/manifest`**; **`/peer/db-snapshot`** (`selection`, scrub opts; `Vary`; optional gzip; `Content-Length` raw; **`X-Snapshot-Length` plain size**; stream; cleanup); **`/peer/files-manifest`**; **`/peer/file/:kind`** (`resolveMediaFile`, `fs`, `Readable`); pairing; pull/upload; status. 
+- `signed`. **`GET /status`**: paired `reachable` (`discovered || probePeer`, cached ~10–15s; signed `POST /peer/hello`, 2.5s timeout); **`/peer/manifest`**; **`/peer/db-snapshot`** (`selection`, scrub opts; `Vary`; optional gzip; `Content-Length` raw; **`X-Snapshot-Length` plain size**; stream; cleanup); **`/peer/files-manifest`**; **`/peer/file/:kind`** (`resolveMediaFile`, `fs`, `Readable`); pairing; pull/upload; status. `client/index.js init` fires one `/status` to start discovery + auto-sync without the panel. 
 
 ### `server/crypto.js`
 - `canon`, `sha256`, `hmac`, `safeEqual`, `signHeaders`, X25519 `keyPair`/`deriveSecret`, `shortCode`. 
@@ -178,7 +178,7 @@ Compared on **source vs target manifests**, not raw DB bytes. **Only enabled dat
 
 All under `/api/ext/lan-sync`. **Nothing internet.** 
 
-**Discovery:** `POST`-less UDP ~every 10 s; no library. 
+**Discovery:** `POST`-less UDP ~every 10 s; no library. **Starts when the app loads** (client `init` fires `GET /status`, which calls `parts()`→`discovery.announce`), not only when the panel opens. 
 
 **Pairing:** requests + public keys + addresses; secret not transmitted (derived). 
 

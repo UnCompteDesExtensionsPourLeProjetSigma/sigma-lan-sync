@@ -32,5 +32,9 @@ export default {
             history.replaceState(history.state, '', `${location.pathname}${rest ? `?${rest}` : ''}${location.hash}`);
             panel.open({ joinLink: `?${PAIR_PARAM}=${payload}` });
         }
+
+        // start LAN discovery and the auto-sync timer without requiring the panel to be opened;
+        // the answer is ignored, this request exists for its effect on the server half.
+        Promise.resolve(ctx.server.call('/status')).catch(() => { /* not ready yet; a later status will warm it */ });
     },
 };

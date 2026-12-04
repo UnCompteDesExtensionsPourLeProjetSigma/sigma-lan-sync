@@ -91,6 +91,17 @@ async function pull(device, peerId) {
     return job;
 }
 
+/** Poll until a paired peer answers; no discovery and no panel open on the other side. */
+async function waitReachable(device, peerId) {
+    for (let i = 0; i < 50; i++) {
+        const { body } = await device.ext('/status');
+        const peer = (body.peers || []).find(p => p.id === peerId);
+        if (peer?.reachable) return true;
+        await sleep(100);
+    }
+    return false;
+}
+
 async function dryRun(device, peerId) {
     const r = await device.ext(`/peers/${peerId}/pull`, 'POST', { dryRun: true });
     assert.equal(r.status, 200, JSON.stringify(r.body));
@@ -204,6 +215,10 @@ test('the phone pairs with the desktop through its link and the code both screen
     assert.deepEqual(phoneStatus.peers.map(p => p.id), [deskId]);
     assert.deepEqual(deskStatus.peers.map(p => p.id), [phoneId]);
     assert.ok(!('secret' in phoneStatus.peers[0]), 'the status never shows a secret');
+    // discovery is disabled in tests; a paired server still counts as reachable without its panel open
+    assert.equal(await waitReachable(phone, deskId), true, 'phone reaches desk');
+    assert.equal(await waitReachable(desk, phoneId), true, 'desk reaches phone');
+    assert.equal((await phone.ext('/status')).body.peers.find(p => p.id === deskId).online, true, 'online alias mirrors reachable');
 });
 
 test('an unpaired caller and a wrong code are refused', async () => {
